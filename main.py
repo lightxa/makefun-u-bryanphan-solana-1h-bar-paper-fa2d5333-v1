@@ -1,262 +1,301 @@
-"""Patient Regime Basket: a deterministic paper-trading bot for make.fun solana-bars-1h.
+"""Patient Regime Basket: a deterministic paper bot for bars-replay/v1.
 
-Design (original, built for a 72-hour forward window of hourly bars):
+Paper only. No wallet, no network, no clock, no randomness: the same bars
+always produce the same orders, byte for byte.
 
-The expensive mistake in a 72h window is churn. Every side pays the fee plus
-modelled slippage plus pool impact, so this bot decides rarely and holds
-between decisions:
-
-1. Starter basket. On the first tradable bar it buys 5% of equity in each of
-   the seven symbols (35% invested). That keeps some participation if the
-   window opens with a rally (the buy-and-hold baseline is fully invested
-   from bar one) without committing before any regime evidence exists.
-2. Regime rebalance every 12 bars. Market state comes from the equal-weight
-   12h return of the universe and breadth (how many symbols rose over 12h):
-   strong uptrend -> 96% in the four best risk-adjusted names; mild uptrend
-   -> 78% in the best five; flat -> 45% in oversold dips (below their 12h
-   EMA by more than 1%) or a 30% low-volatility core; downtrend -> only
-   deep dips (more than 2.5% below EMA) at 20%, otherwise cash.
-   Scores blend 6h and 12h returns divided by trailing hourly volatility,
-   and sizing is inverse-volatility with a 24% per-symbol cap.
-3. Hysteresis. A position whose target weight is within 4% of equity of its
-   current weight is left untouched, and trades under 0.8% of equity are
-   skipped, so rebalances only pay costs for changes that matter.
-4. Crash brake. Between rebalances, if the equal-weight universe falls more
-   than 2.5% in 3 hours while exposure is above 20%, everything is sold and
-   the bot waits for the next scheduled rebalance.
-5. Drawdown brake. If equity is more than 10% below its peak, target
-   exposure is capped at 35%; more than 16% below, capped at 15%. This
-   protects the 25% maximum-drawdown guardrail.
-6. Trade-count guard. If fewer than 12 orders have been sent by the 54th
-   tradable bar, small 1.5% probe buys are added so the minimum-trades
-   guardrail is met even in a window where the bot mostly sat in cash.
-
-Buys carry a 200 bps max-slippage bound (do not chase a gap up), sells a
-1000 bps bound (an exit must not be refused by a gap down). Order size is
-also refused when the modelled pool impact would exceed 60 bps.
-
-Deterministic, standard library only, no network, no clock, no randomness.
+Idea, in one breath: start with a modest basket, then let the market's own
+breadth set how much risk to carry. Every twelve bars the bot re-reads the
+regime (how many symbols sit above their 24-bar average, and how the
+average momentum looks), picks the calmest risers, sizes them by inverse
+volatility with a hard per-asset cap, and only trades when a position is
+far enough from target to be worth the slippage. Crash and drawdown brakes
+cut exposure fast; re-risking is always slow. Sells go out one bar before
+buys, because a sell's proceeds never fund a buy in the same reply.
 """
 
 import math
 import os
-import statistics
 import sys
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "vendor"))
 import makefun_bars
 
-STARTER_WEIGHT = 0.05          # per symbol, 35% total across seven symbols
-REBALANCE_EVERY = 12           # bars between regime decisions
-HYSTERESIS = 0.04              # ignore target changes smaller than 4% of equity
-MIN_TRADE_FRACTION = 0.008     # skip trades under 0.8% of equity
-MAX_WEIGHT = 0.24              # per-symbol cap, under the 25% harness cap
-CRASH_3H = -0.025              # equal-weight 3h fall that triggers full exit
-BUY_MAX_SLIPPAGE_BPS = 200
-SELL_MAX_SLIPPAGE_BPS = 1000
-MAX_IMPACT_BPS = 60
-CORE = ("WETH", "SOL", "JITOSOL")
+# --- tunables, all plain numbers so a reviewer can argue with them --------
+STARTER_EXPOSURE = 0.35      # first basket, before any regime read
+MAX_EXPOSURE = 0.96          # never fully invested; keep a cash buffer
+MIN_EXPOSURE = 0.0
+ASSET_CAP = 0.24             # hard ceiling per symbol, fraction of equity
+REBALANCE_EVERY = 12         # bars between regime rebalances
+TREND_WINDOW = 24            # bars for trend and volatility reads
+HYSTERESIS = 0.025           # ignore target gaps under 2.5% of equity
+MAX_TURNOVER = 0.60          # per rebalance, fraction of equity traded
+DRAWDOWN_SOFT = 0.05         # halve exposure past 5% drawdown
+DRAWDOWN_HARD = 0.09         # quarter exposure past 9% drawdown
+CRASH_BAR = -0.04            # basket-average one-bar drop that trips the brake
+HISTORY_KEEP = 240           # closes remembered per symbol
 
 
-class Bot:
+class Basket:
+    """All bot memory. One instance per run; nothing survives the process."""
+
     def __init__(self):
-        self.closes = {}        # symbol -> list of closes, oldest first
-        self.tradable = 0       # tradable batches answered so far
-        self.next_rebalance = None
-        self.orders_sent = 0
-        self.peak_equity = None
+        self.closes = {}          # symbol -> [close, ...] oldest first
+        self.peak_equity = 0
+        self.last_rebalance = -10 ** 9
+        self.pending_targets = None   # weights to buy toward next bar
         self.started = False
+        self.brake_until = -1     # seq until which re-risking is frozen
+        self.last_seen = {}       # symbol -> seq of its freshest bar
 
-    # -- market helpers -----------------------------------------------------
-    def ret(self, symbol, bars):
-        series = self.closes.get(symbol, [])
-        if len(series) <= bars:
+    # -- market reads ------------------------------------------------------
+    def record(self, batch):
+        for bar in batch["bars"]:
+            self.last_seen[bar["symbol"]] = batch["seq"]
+            hist = self.closes.setdefault(bar["symbol"], [])
+            hist.append(int(bar["c"]))
+            if len(hist) > HISTORY_KEEP:
+                del hist[: len(hist) - HISTORY_KEEP]
+
+    def momentum(self, symbol):
+        hist = self.closes.get(symbol, [])
+        if len(hist) < 6 or hist[0] <= 0:
             return 0.0
-        return series[-1] / series[-1 - bars] - 1.0
+        look = hist[-TREND_WINDOW - 1] if len(hist) > TREND_WINDOW else hist[0]
+        return hist[-1] / look - 1.0 if look > 0 else 0.0
 
-    def volatility(self, symbol, bars=18):
-        series = self.closes.get(symbol, [])
-        rets = [math.log(series[i] / series[i - 1])
-                for i in range(max(1, len(series) - bars), len(series))]
-        if len(rets) < 3:
-            return 0.01
-        return max(statistics.pstdev(rets), 0.002)
+    def volatility(self, symbol):
+        hist = self.closes.get(symbol, [])
+        rets = []
+        for prev, cur in zip(hist[-TREND_WINDOW - 1:], hist[-TREND_WINDOW:]):
+            if prev > 0 and cur > 0:
+                rets.append(math.log(cur / prev))
+        if len(rets) < 4:
+            return 0.02
+        mean = sum(rets) / len(rets)
+        var = sum((r - mean) ** 2 for r in rets) / len(rets)
+        return max(math.sqrt(var), 0.002)
 
-    def ema(self, symbol, bars=12):
-        series = self.closes.get(symbol, [])
-        if not series:
+    def above_trend(self, symbol):
+        hist = self.closes.get(symbol, [])
+        if len(hist) < 8:
             return None
-        alpha = 2.0 / (bars + 1)
-        value = series[0]
-        for price in series[1:]:
-            value = alpha * price + (1.0 - alpha) * value
-        return value
+        window = hist[-TREND_WINDOW:]
+        return hist[-1] > sum(window) / len(window)
 
-    def symbols(self, state):
-        return sorted(state.symbols)
-
-    def current_weights(self, state):
-        weights = {}
-        if state.equity <= 0:
-            return weights
-        for symbol, holding in state.positions.items():
-            weights[symbol] = state.value(symbol, holding.qty) / state.equity
-        return weights
-
-    # -- target weights -----------------------------------------------------
-    def regime_targets(self, state):
-        symbols = self.symbols(state)
-        market_12h = sum(self.ret(s, 12) for s in symbols) / len(symbols)
-        breadth = sum(1 for s in symbols if self.ret(s, 12) > 0)
-        score = {
-            s: (0.5 * self.ret(s, 6) + 0.5 * self.ret(s, 12))
-               / (self.volatility(s) * math.sqrt(6))
-            for s in symbols
-        }
-        ranked = sorted(symbols, key=lambda s: (-score[s], s))
-
-        if market_12h > 0.015 and breadth >= 5:
-            exposure, picks = 0.96, ranked[:4]
-        elif market_12h > 0 and breadth >= 4:
-            exposure, picks = 0.78, ranked[:5]
-        elif market_12h > -0.015:
-            dips = [s for s in sorted(symbols, key=lambda s: self.deviation(s))
-                    if self.deviation(s) < -0.01][:3]
-            if dips:
-                exposure, picks = 0.45, dips
-            else:
-                exposure, picks = 0.30, [s for s in CORE if s in state.symbols]
-        else:
-            dips = [s for s in sorted(symbols, key=lambda s: self.deviation(s))
-                    if self.deviation(s) < -0.025][:2]
-            exposure, picks = (0.20, dips) if dips else (0.0, [])
-
-        # Drawdown brake caps whatever the regime asked for.
-        if self.peak_equity:
-            drawdown = 1.0 - state.equity / self.peak_equity
-            if drawdown > 0.16:
-                exposure = min(exposure, 0.15)
-            elif drawdown > 0.10:
-                exposure = min(exposure, 0.35)
-
-        if not picks or exposure <= 0:
-            return {}
-        inverse_vol = {s: 1.0 / self.volatility(s) for s in picks}
-        total = sum(inverse_vol.values())
-        return {s: min(MAX_WEIGHT, exposure * inverse_vol[s] / total) for s in picks}
-
-    def deviation(self, symbol):
-        series = self.closes.get(symbol, [])
-        average = self.ema(symbol, 12)
-        if not series or not average:
+    def last_bar_return(self, symbol):
+        hist = self.closes.get(symbol, [])
+        if len(hist) < 2 or hist[-2] <= 0:
             return 0.0
-        return series[-1] / average - 1.0
+        return hist[-1] / hist[-2] - 1.0
 
-    # -- order construction -------------------------------------------------
-    def orders_toward(self, state, targets):
-        """Orders moving current weights toward targets, sells before buys."""
-        current = self.current_weights(state)
-        equity = state.equity
+    # -- regime ------------------------------------------------------------
+    def regime_exposure(self, symbols):
+        reads = [self.above_trend(s) for s in symbols]
+        reads = [r for r in reads if r is not None]
+        if not reads:
+            return STARTER_EXPOSURE
+        breadth = sum(reads) / len(reads)
+        avg_mom = sum(self.momentum(s) for s in symbols) / max(len(symbols), 1)
+        # Breadth is the dial; momentum only nudges it.
+        if breadth < 0.30:
+            base = 0.20
+        elif breadth < 0.50:
+            base = 0.45
+        elif breadth < 0.70:
+            base = 0.70
+        else:
+            base = MAX_EXPOSURE
+        if avg_mom < -0.05:
+            base *= 0.7
+        elif avg_mom > 0.05:
+            base = min(MAX_EXPOSURE, base * 1.1)
+        return max(MIN_EXPOSURE, min(MAX_EXPOSURE, base))
+
+    def target_weights(self, state, symbols, exposure):
+        """Inverse-volatility weights over the calmest risers, capped."""
+        caps = state.hello.get("caps", {})
+        max_positions = int(caps.get("max_open_positions", 8) or 8)
+        max_weight = int(caps.get("max_weight_bps", 10000) or 10000) / 10000.0
+        cap = min(ASSET_CAP, max_weight)
+        scored = sorted(
+            symbols,
+            key=lambda s: (-(self.momentum(s) / self.volatility(s)), s),
+        )
+        picks = [s for s in scored if self.momentum(s) > -0.02][:max_positions]
+        if not picks:
+            picks = scored[: min(3, len(scored))]
+        raw = {s: 1.0 / self.volatility(s) for s in picks}
+        weights = {}
+        remaining = exposure
+        pool = dict(raw)
+        # Water-filling: hand out exposure by inverse vol, cap, redistribute.
+        while pool and remaining > 1e-9:
+            total = sum(pool.values())
+            capped = []
+            for s in sorted(pool):
+                share = remaining * pool[s] / total
+                if share >= cap:
+                    weights[s] = cap
+                    remaining -= cap
+                    capped.append(s)
+            if not capped:
+                for s in sorted(pool):
+                    weights[s] = remaining * pool[s] / total
+                remaining = 0.0
+            for s in capped:
+                del pool[s]
+        return {s: w for s, w in weights.items() if w > 0.005}
+
+    # -- order building ------------------------------------------------------
+    def slippage_bps(self, state, symbol, amount):
+        impact = state.impact_bps(symbol, max(amount, 1))
+        if impact is None:
+            return 150
+        return min(500, max(80, impact + 60))
+
+    def build_orders(self, state, targets, phase):
+        """phase 'sell' trims toward targets; phase 'buy' spends cash upward."""
+        equity = max(state.equity, 1)
+        caps = state.hello.get("caps", {})
+        max_orders = int(caps.get("max_orders_per_bar", 10) or 10)
+        min_notional = int(caps.get("min_notional_quote_units", 0) or 0)
+        floor = max(min_notional, equity // 2000, 1)
+        turnover_budget = int(MAX_TURNOVER * equity)
+        deltas = []
+        held = set(state.positions)
+        for symbol in sorted(held | set(targets)):
+            holding = state.positions.get(symbol)
+            current = state.value(symbol, holding.qty) if holding else 0
+            target_value = int(targets.get(symbol, 0.0) * equity)
+            deltas.append((abs(target_value - current), symbol, current, target_value))
+        deltas.sort(key=lambda d: (-d[0], d[1]))
         orders = []
-        cash_left = state.cash
-
-        for symbol in sorted(set(current) | set(targets)):
-            cur = current.get(symbol, 0.0)
-            tgt = targets.get(symbol, 0.0)
-            if cur > 0 and abs(tgt - cur) < HYSTERESIS:
-                continue
-            diff = tgt - cur
-            if abs(diff) < MIN_TRADE_FRACTION and tgt > 0:
-                continue
-            if diff < 0:
-                holding = state.positions.get(symbol)
-                if not holding or holding.qty <= 0:
+        spent_cash = 0
+        for gap, symbol, current, target_value in deltas:
+            if len(orders) >= max_orders or turnover_budget <= 0:
+                break
+            holding = state.positions.get(symbol)
+            if phase == "sell":
+                if holding is None or current <= target_value:
                     continue
-                if tgt <= 0:
+                excess = current - target_value
+                if target_value > 0 and excess < HYSTERESIS * equity:
+                    continue
+                excess = min(excess, turnover_budget)
+                if excess < floor and target_value > 0:
+                    continue
+                if target_value <= 0 or excess >= current:
                     qty = holding.qty
                 else:
-                    qty = int(holding.qty * (-diff) / cur)
+                    qty = max(1, holding.qty * excess // max(current, 1))
+                qty = min(qty, holding.qty)
                 if qty <= 0:
                     continue
-                if state.value(symbol, qty) < 1_000_000:  # min notional, micro-USDC
+                orders.append({
+                    "side": "sell",
+                    "symbol": symbol,
+                    "qty": qty,
+                    "max_slippage_bps": self.slippage_bps(state, symbol, excess),
+                })
+                turnover_budget -= excess
+            else:  # buy
+                if target_value <= current:
                     continue
-                orders.append({"side": "sell", "symbol": symbol, "qty": qty,
-                               "max_slippage_bps": SELL_MAX_SLIPPAGE_BPS})
-        for symbol in sorted(targets):
-            cur = current.get(symbol, 0.0)
-            tgt = targets[symbol]
-            if cur > 0 and abs(tgt - cur) < HYSTERESIS:
-                continue
-            diff = tgt - cur
-            if diff < MIN_TRADE_FRACTION:
-                continue
-            spend = int(diff * equity)
-            spend = min(spend, cash_left, state.weight_room(symbol))
-            if spend < 1_000_000:
-                continue
-            impact = state.impact_bps(symbol, spend)
-            if impact is not None and impact > MAX_IMPACT_BPS:
-                continue
-            cash_left -= spend
-            orders.append({"side": "buy", "symbol": symbol,
-                           "notional_quote_units": spend,
-                           "max_slippage_bps": BUY_MAX_SLIPPAGE_BPS})
-        cap = state.hello["caps"]["max_orders_per_bar"]
-        return orders[:cap]
-
-    # -- main callback ------------------------------------------------------
-    def on_batch(self, state, batch):
-        for bar in batch["bars"]:
-            self.closes.setdefault(bar["symbol"], []).append(int(bar["c"]))
-        if state.warming_up:
-            return []
-        self.tradable += 1
-        if self.peak_equity is None or state.equity > self.peak_equity:
-            self.peak_equity = state.equity
-
-        history = min((len(v) for v in self.closes.values()), default=0)
-        orders = []
-        if not self.started:
-            self.started = True
-            if history > 12:
-                # A warm-up already supplied regime evidence: decide now.
-                orders = self.orders_toward(state, self.regime_targets(state))
-                self.next_rebalance = self.tradable + REBALANCE_EVERY
-            else:
-                targets = {s: STARTER_WEIGHT for s in self.symbols(state)}
-                orders = self.orders_toward(state, targets)
-                self.next_rebalance = self.tradable + REBALANCE_EVERY
-        elif self.tradable >= self.next_rebalance:
-            orders = self.orders_toward(state, self.regime_targets(state))
-            self.next_rebalance = self.tradable + REBALANCE_EVERY
-        else:
-            # Crash brake between scheduled decisions.
-            symbols = self.symbols(state)
-            exposure = sum(self.current_weights(state).values())
-            if exposure > 0.20 and history > 3:
-                market_3h = sum(self.ret(s, 3) for s in symbols) / len(symbols)
-                if market_3h < CRASH_3H:
-                    orders = self.orders_toward(state, {})
-
-        # Minimum-trades guard: probe buys late in the window if still short.
-        if not orders and self.tradable >= 54 and self.orders_sent < 12:
-            for symbol in CORE:
-                if symbol in state.symbols and symbol not in state.positions:
-                    spend = int(0.015 * state.equity)
-                    if 1_000_000 <= spend <= state.cash:
-                        orders = [{"side": "buy", "symbol": symbol,
-                                   "notional_quote_units": spend,
-                                   "max_slippage_bps": BUY_MAX_SLIPPAGE_BPS}]
-                    break
-
-        self.orders_sent += len(orders)
+                want = target_value - current
+                if want < HYSTERESIS * equity and current > 0:
+                    continue
+                want = min(want, turnover_budget, state.cash - spent_cash,
+                           state.weight_room(symbol))
+                if want < floor:
+                    continue
+                impact = state.impact_bps(symbol, int(want))
+                if impact is not None and impact > 400:
+                    continue  # pool too thin: the fill would eat the edge
+                orders.append({
+                    "side": "buy",
+                    "symbol": symbol,
+                    "notional_quote_units": int(want),
+                    "max_slippage_bps": self.slippage_bps(state, symbol, want),
+                })
+                spent_cash += int(want)
+                turnover_budget -= int(want)
         return orders
 
+    # -- main decision -------------------------------------------------------
+    def decide(self, state, batch):
+        self.record(batch)
+        if state.warming_up:
+            return []
+        # Fresh symbols only: one silent for over two bars is not tradeable
+        # information any more, however good its last print looked.
+        symbols = sorted(
+            s for s in state.symbols
+            if state.close(s) is not None
+            and state.seq - self.last_seen.get(s, -10 ** 9) <= 2
+        )
+        if not symbols or state.equity <= 0:
+            return []
+        self.peak_equity = max(self.peak_equity, state.equity)
+        drawdown = 1.0 - state.equity / self.peak_equity if self.peak_equity else 0.0
+        crash = (
+            sum(self.last_bar_return(s) for s in symbols) / len(symbols) <= CRASH_BAR
+        )
 
-def main():
-    bot = Bot()
-    makefun_bars.run(bot.on_batch)
+        # Second half of a rebalance: yesterday's sells settled, now buy.
+        # A crash bar cancels the queue instead of buying into the drop.
+        if self.pending_targets is not None and not crash:
+            targets = self.pending_targets
+            self.pending_targets = None
+            return self.build_orders(state, targets, "buy")
+        self.pending_targets = None
+        due = state.seq - self.last_rebalance >= REBALANCE_EVERY
+        if not self.started:
+            exposure = STARTER_EXPOSURE
+        elif crash or drawdown >= DRAWDOWN_SOFT:
+            exposure = self.regime_exposure(symbols)
+            if drawdown >= DRAWDOWN_HARD:
+                exposure *= 0.25
+            elif drawdown >= DRAWDOWN_SOFT:
+                exposure *= 0.5
+            if crash:
+                exposure *= 0.5
+            if crash or drawdown >= DRAWDOWN_HARD:
+                self.brake_until = state.seq + 6
+            due = True
+        elif due:
+            exposure = self.regime_exposure(symbols)
+        else:
+            return []
+
+        if state.seq < self.brake_until and self.started:
+            # Cooldown: hold or trim, never add risk back this soon.
+            invested = 1.0 - state.cash / max(state.equity, 1)
+            exposure = min(exposure, max(invested, 0.0))
+
+        targets = self.target_weights(state, symbols, exposure)
+        self.last_rebalance = state.seq
+        if self.started and not crash and drawdown < DRAWDOWN_SOFT:
+            gap = 0.0
+            for symbol in set(targets) | set(state.positions):
+                holding = state.positions.get(symbol)
+                current = state.value(symbol, holding.qty) if holding else 0
+                gap += abs(targets.get(symbol, 0.0) * state.equity - current)
+            if gap < 0.08 * state.equity:
+                return []  # close enough; fees would eat the difference
+        self.started = True
+        sells = self.build_orders(state, targets, "sell")
+        if sells:
+            self.pending_targets = targets
+            return sells
+        return self.build_orders(state, targets, "buy")
+
+
+_BASKET = Basket()
+
+
+def on_batch(state, batch):
+    return _BASKET.decide(state, batch)
 
 
 if __name__ == "__main__":
-    main()
+    makefun_bars.run(on_batch)
